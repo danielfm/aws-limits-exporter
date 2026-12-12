@@ -1,14 +1,16 @@
 package core
 
 import (
+	"context"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/aws/aws-sdk-go/aws"
-	"github.com/aws/aws-sdk-go/aws/endpoints"
-	"github.com/aws/aws-sdk-go/aws/session"
-	"github.com/aws/aws-sdk-go/service/support"
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/service/support"
+	"github.com/aws/aws-sdk-go-v2/service/support/types"
 	"github.com/golang/glog"
 	"github.com/prometheus/client_golang/prometheus"
 )
@@ -121,18 +123,16 @@ var (
 	}
 )
 
+var awsRegionPattern = regexp.MustCompile(`^[a-z]{2}(-[a-z]+)+-[0-9]+$`)
+
+func isValidRegionName(region string) bool {
+	return region == "" || awsRegionPattern.MatchString(region)
+}
+
 // validateRegionName ...
 func validateRegionName(region string) {
-	if region != "" {
-		availableRegions := endpoints.AwsPartition().Regions()
-		if _, ok := availableRegions[region]; !ok {
-			regions := make([]string, 0, len(availableRegions))
-			for key := range availableRegions {
-				regions = append(regions, key)
-			}
-
-			glog.Fatalf("Invalid AWS region %s, valid regions: %s", region, strings.Join(regions, ","))
-		}
+	if !isValidRegionName(region) {
+		glog.Fatalf("Invalid AWS region %s", region)
 	}
 }
 
@@ -140,11 +140,13 @@ func validateRegionName(region string) {
 func NewSupportClient() *SupportClientImpl {
 	// Trusted Advisor API does not work in every region, but we can use it
 	// via the `us-east-1` region to get data from other regions
-	sess := session.Must(session.NewSession(aws.NewConfig().WithRegion("us-east-1")))
+	cfg, err := config.LoadDefaultConfig(context.Background(), config.WithRegion("us-east-1"))
+	if err != nil {
+		glog.Fatalf("Unable to load AWS SDK config: %v", err)
+	}
 
-	session.NewSession()
 	return &SupportClientImpl{
-		SupportClient: support.New(sess),
+		SupportClient: support.NewFromConfig(cfg),
 	}
 }
 
@@ -160,7 +162,7 @@ func (client *SupportClientImpl) RequestServiceLimitsRefreshLoop() {
 				CheckId: aws.String(checkID),
 			}
 			glog.Infof("Refreshing Trusted Advisor check '%s'...", checkID)
-			_, err := client.SupportClient.RefreshTrustedAdvisorCheck(input)
+			_, err := client.SupportClient.RefreshTrustedAdvisorCheck(context.Background(), input)
 			if err != nil {
 				glog.Errorf("Error when requesting status refresh: %v", err)
 				continue
@@ -173,12 +175,12 @@ func (client *SupportClientImpl) RequestServiceLimitsRefreshLoop() {
 }
 
 // DescribeServiceLimitsCheckResult ...
-func (client *SupportClientImpl) DescribeServiceLimitsCheckResult(checkID string) (*support.TrustedAdvisorCheckResult, error) {
+func (client *SupportClientImpl) DescribeServiceLimitsCheckResult(checkID string) (*types.TrustedAdvisorCheckResult, error) {
 	input := &support.DescribeTrustedAdvisorCheckResultInput{
 		CheckId: aws.String(checkID),
 	}
 
-	output, err := client.SupportClient.DescribeTrustedAdvisorCheckResult(input)
+	output, err := client.SupportClient.DescribeTrustedAdvisorCheckResult(context.Background(), input)
 	if err != nil {
 		return nil, err
 	}
@@ -224,22 +226,29 @@ func (e *SupportExporter) Describe(ch chan<- *prometheus.Desc) {
 			continue
 		}
 
+		if result == nil {
+			continue
+		}
+
 		for _, resource := range result.FlaggedResources {
-			resourceID := aws.StringValue(resource.ResourceId)
+			if len(resource.Metadata) < 2 {
+				continue
+			}
+			resourceID := aws.ToString(resource.ResourceId)
 
 			// Sanity check in order not to report the same metric more than once
 			if _, ok := e.metricsUsed[resourceID]; ok {
 				continue
 			}
 
-			region := aws.StringValue(resource.Metadata[0])
+			region := aws.ToString(resource.Metadata[0])
 
 			// Filter region
 			if !e.validateMetricRegion(region) {
 				continue
 			}
 
-			serviceName := aws.StringValue(resource.Metadata[1])
+			serviceName := aws.ToString(resource.Metadata[1])
 			serviceNameLower := strings.ToLower(serviceName)
 
 			e.metricsUsed[resourceID] = newServerMetric(region, serviceNameLower, "used_total", "Current used amount of the given resource.", []string{"resource", "service"})
@@ -259,9 +268,15 @@ func (e *SupportExporter) Collect(ch chan<- prometheus.Metric) {
 			glog.Errorf("Cannot retrieve Trusted Advisor check results data: %v", err)
 			continue
 		}
+		if result == nil {
+			continue
+		}
 
 		for _, resource := range result.FlaggedResources {
-			resourceID := aws.StringValue(resource.ResourceId)
+			if len(resource.Metadata) < 5 {
+				continue
+			}
+			resourceID := aws.ToString(resource.ResourceId)
 
 			// Sanity check in order not to report the same metric more than once
 			metricUsed, ok := e.metricsUsed[resourceID]
@@ -270,18 +285,18 @@ func (e *SupportExporter) Collect(ch chan<- prometheus.Metric) {
 			}
 
 			// Filter region
-			if !e.validateMetricRegion(aws.StringValue(resource.Metadata[0])) {
+			if !e.validateMetricRegion(aws.ToString(resource.Metadata[0])) {
 				continue
 			}
 
-			resourceName := aws.StringValue(resource.Metadata[2])
-			serviceName := aws.StringValue(resource.Metadata[1])
+			resourceName := aws.ToString(resource.Metadata[2])
+			serviceName := aws.ToString(resource.Metadata[1])
 
 			metricLimit := e.metricsLimit[resourceID]
-			limitValue, _ := strconv.ParseFloat(aws.StringValue(resource.Metadata[3]), 64)
+			limitValue, _ := strconv.ParseFloat(aws.ToString(resource.Metadata[3]), 64)
 			ch <- prometheus.MustNewConstMetric(metricLimit, prometheus.GaugeValue, limitValue, resourceName, serviceName)
 
-			usedValue, _ := strconv.ParseFloat(aws.StringValue(resource.Metadata[4]), 64)
+			usedValue, _ := strconv.ParseFloat(aws.ToString(resource.Metadata[4]), 64)
 			ch <- prometheus.MustNewConstMetric(metricUsed, prometheus.GaugeValue, usedValue, resourceName, serviceName)
 		}
 	}
